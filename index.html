@@ -124,7 +124,7 @@ details .row{margin-top:.5rem}
 <div class="foot"><span class="key">二重点曲線</span><span class="key triple">三重点</span><span id="meshStats"></span></div>
 </section>
 <div class="lower">
-<section class="panel sub"><h2 id="sliceTitle">回転角 θ の断面</h2><div class="row"><input type="range" id="theta" aria-label="断面の回転角 θ" min="0" max="359.9" step=".1" value="35"><output id="thetaV" for="theta">35°</output><button id="play">再生</button></div><div class="slice"><canvas id="slice" role="img" aria-label="選択した回転角の断面"></canvas></div><p id="sliceHint" class="hint">断面の射影 (X, r)。軸上の丸印は、回転中も動かない両端点です。色は隠れた座標 h を表します。</p></section>
+<section class="panel sub"><h2 id="sliceTitle">回転角 θ の断面</h2><div class="row"><input type="range" id="theta" aria-label="断面の回転角 θ" min="0" max="359.9" step=".1" value="35"><output id="thetaV" for="theta">35°</output><button id="play">再生</button></div><div class="slice"><canvas id="slice" role="img" aria-label="選択した回転角の断面の結び目図式" aria-describedby="sliceHint"></canvas></div><p id="sliceHint" class="hint">交差では、つながっている弧が上側、切れ目のある弧が下側です。軸上の丸印はタングルの支点です。</p></section>
 <section class="panel sub"><h2>検出された三重点</h2><p id="tripleSummary" class="hint"></p><div id="tripleList" class="points"></div><p id="pointInfo" class="details" aria-live="polite"></p><div class="rule"></div><details><summary>モデルと数値近似について</summary><div id="math" class="details"></div><p class="hint">二重点曲線と三重点は、曲面に隠れる位置も重ねて表示します。接する交差や近接した特異点は、数値近似で見落とすことがあります。三重点の検出数は、現在の射影と精度での値です。</p><p class="note">ドラッグで回転、ホイール／ピンチで拡大縮小、Shift＋ドラッグで移動。</p></details></section>
 </div>
 <section class="panel compare" id="comparison">
@@ -427,7 +427,119 @@ function drawPivots(ctx, xy, points, d) {
         ctx.stroke();
     }
 }
-function drawSlice(){if(!projection)return;if(model.mode==='ribbon1'){drawRibbonSlice();return}let cv=$('slice');resize(cv);let ctx=cv.getContext('2d'),W=cv.width,H=cv.height,d=Math.min(devicePixelRatio||1,2),position=Number($('theta').value)/360*model.M,j=Math.floor(position),f=position-j,A=projection.P[j].map((p,i)=>lerp(p,projection.P[(j+1)%model.M][i],f)),hits=sectionHits(A),scale=Math.min((W-38*d)/2.45,(H-32*d)/2.5),x0=W/2,y0=H-20*d,xy=p=>[x0+p[0]*scale,y0-p[1]*scale];ctx.clearRect(0,0,W,H);ctx.strokeStyle='#d5e0e6';ctx.lineWidth=d;ctx.beginPath();ctx.moveTo(12*d,y0);ctx.lineTo(W-12*d,y0);ctx.moveTo(x0,9*d);ctx.lineTo(x0,y0);ctx.stroke();ctx.fillStyle='#627789';ctx.font=`${10*d}px system-ui`;ctx.fillText('X',W-18*d,y0-4*d);ctx.fillText('r',x0+4*d,13*d);ctx.lineCap='round';ctx.lineWidth=2.4*d;for(let i=0;i<A.length-1;i++){if($('style').value==='broken'&&hits.some(h=>Math.abs(h.lo-i-.5)<1.45))continue;let col=color((A[i][2]+A[i+1][2])/2);ctx.strokeStyle=`rgb(${col.map(v=>Math.round(v*255)).join(',')})`;ctx.beginPath();ctx.moveTo(...xy(A[i]));ctx.lineTo(...xy(A[i+1]));ctx.stroke()}if($('double').checked){ctx.fillStyle='#ab4b25';for(let h of hits){ctx.beginPath();ctx.arc(...xy([h.x,h.r]),2.4*d,0,TAU);ctx.fill()}}drawPivots(ctx,xy,A,d);const point=projection.triples[selectedTriple];if($('triple').checked&&point&&Math.abs(point.theta/TAU*360-Number($('theta').value))<.12){const [x,y]=xy([point.x,point.r]);ctx.beginPath();ctx.moveTo(x,y-5*d);ctx.lineTo(x+5*d,y);ctx.lineTo(x,y+5*d);ctx.lineTo(x-5*d,y);ctx.closePath();ctx.fillStyle='#af185e';ctx.fill()}ctx.fillStyle='#42576a';ctx.fillText('交差 '+hits.length+' 点（数値）',10*d,14*d);$('thetaV').textContent=$('theta').value+'°'}
+function selectedSection() {
+    const degrees = Number($('theta').value);
+    const position = degrees * model.M / 360;
+    const j = Math.floor(position), f = position-j, next = (j+1)%model.M;
+    const points = projection.P[j].map((p,i)=>lerp(p,projection.P[next][i],f));
+    return {degrees,j,f,next,points};
+}
+
+function uncutIntervals(start, end, gaps) {
+    const intervals = [];
+    let cursor = start;
+    for (const [a,b] of gaps) {
+        if (b <= cursor) continue;
+        if (a >= end) break;
+        if (a > cursor) intervals.push([cursor,a]);
+        cursor = b;
+    }
+    if (cursor < end) intervals.push([cursor,end]);
+    return intervals;
+}
+
+// Cut the lower branch by visual length so the gap remains visible when
+// mesh resolution or canvas size changes. Parameters are segment indices.
+function sectionGaps(points, hits, pixelsPerUnit) {
+    const distances = [0];
+    for (let i=1; i<points.length; i++) {
+        distances.push(distances[i-1] + Math.hypot(
+            points[i][0]-points[i-1][0], points[i][1]-points[i-1][1]));
+    }
+    const length = distances.at(-1);
+    const distanceAt = u => {
+        const i = Math.floor(u);
+        return distances[i] + (distances[i+1]-distances[i])*(u-i);
+    };
+    function parameterAt(distance) {
+        if (distance <= 0) return 0;
+        if (distance >= length) return points.length-1;
+        let lo=0, hi=points.length-1;
+        while (hi-lo>1) {
+            const mid = Math.floor((lo+hi)/2);
+            if (distances[mid] <= distance) lo=mid;
+            else hi=mid;
+        }
+        return lo+(distance-distances[lo])/(distances[hi]-distances[lo]);
+    }
+    const over = hits.map(hit=>distanceAt(hit.lo===hit.si ? hit.sk : hit.si));
+    return hits.map(({lo}) => {
+        const center = distanceAt(lo);
+        let radius = 5.5/pixelsPerUnit;
+        // Avoid erasing a nearby upper crossing along the same arc.
+        for (const distance of over) {
+            const separation = Math.abs(center-distance);
+            if (separation > 1e-8) radius = Math.min(radius,separation*.48);
+        }
+        return [parameterAt(center-radius),parameterAt(center+radius)];
+    }).sort((a,b)=>a[0]-b[0]);
+}
+
+function drawSlice() {
+    if (!projection) return;
+    if (model.mode==='ribbon1') { drawRibbonSlice(); return; }
+    const {degrees,points} = selectedSection();
+    const hits = sectionHits(points);
+    const cv = $('slice');
+    resize(cv);
+    const ctx = cv.getContext('2d'), W=cv.width, H=cv.height;
+    const d = Math.min(devicePixelRatio||1,2);
+    const scale = Math.max(1,Math.min((W-38*d)/2.45,(H-32*d)/2.5));
+    const x0=W/2, y0=H-20*d;
+    const xy = ([x,r]) => [x0+x*scale,y0-r*scale];
+    const sample = u => {
+        const i = Math.min(Math.floor(u),points.length-2);
+        return xy(lerp(points[i],points[i+1],u-i));
+    };
+
+    ctx.clearRect(0,0,W,H);
+    ctx.strokeStyle='#d5e0e6';
+    ctx.lineWidth=d;
+    ctx.beginPath();
+    ctx.moveTo(12*d,y0);
+    ctx.lineTo(W-12*d,y0);
+    ctx.moveTo(x0,9*d);
+    ctx.lineTo(x0,y0);
+    ctx.stroke();
+
+    const gaps = sectionGaps(points,hits,scale/d);
+    ctx.strokeStyle='#30224d';
+    ctx.lineCap='round';
+    ctx.lineJoin='round';
+    ctx.lineWidth=2.5*d;
+    ctx.beginPath();
+    for (const [a,b] of uncutIntervals(0,points.length-1,gaps)) {
+        ctx.moveTo(...sample(a));
+        for (let i=Math.floor(a)+1; i<b; i++) ctx.lineTo(...xy(points[i]));
+        ctx.lineTo(...sample(b));
+    }
+    ctx.stroke();
+    drawPivots(ctx,xy,points,d);
+
+    const point = projection.triples[selectedTriple];
+    if ($('triple').checked && point && Math.abs(point.theta/TAU*360-degrees)<.12) {
+        const [x,y] = xy([point.x,point.r]);
+        ctx.fillStyle='#af185e';
+        ctx.font=`bold ${11*d}px system-ui`;
+        ctx.fillText(`T${selectedTriple+1}`,x+8*d,y-7*d);
+    }
+    ctx.fillStyle='#42576a';
+    ctx.font=`${11*d}px system-ui`;
+    ctx.fillText('X',W-18*d,y0-4*d);
+    ctx.fillText('r',x0+4*d,13*d);
+    ctx.fillText(`交差 ${hits.length} 点（数値）`,10*d,14*d);
+    $('thetaV').textContent=degrees+'°';
+}
 function updateInfo() {
     const {mode,knotLabel,m,n,w,N,M,faces} = model;
     const names = {
@@ -507,31 +619,22 @@ function svgRGB(a,i){return '#'+a.slice(i+3,i+6).map(x=>clamp(Math.round(x*255),
 function exportSurfaceSVG(){if(!model)return;let cv=$('gl'),W=cv.clientWidth||1000,H=cv.clientHeight||600,ca=Math.cos(camera.yaw),sa=Math.sin(camera.yaw),cb=Math.cos(camera.pitch),sb=Math.sin(camera.pitch),scale=(model.mode==='ribbon1'?model.viewScale/2:.245)*Math.min(W,H)*camera.zoom,ox=W*(1+camera.pan[0])/2,oy=H*(1-camera.pan[1])/2;function point(a,i){let x=a[i],y=a[i+1],z=a[i+2],qx=ca*x+sa*z,qz=-sa*x+ca*z;return [ox+scale*qx,oy-scale*(cb*y-sb*qz),sb*y+cb*qz]}const xy=p=>`${p[0].toFixed(3)} ${p[1].toFixed(3)}`;let prim=[],wire=$('style').value==='wire';if(!wire&&$('style').value!=='curves'){let A=software.A;for(let i=0;i<A.length;i+=18){let p=point(A,i),q=point(A,i+6),r=point(A,i+12),c=svgRGB(A,i);prim.push([(p[2]+q[2]+r[2])/3,`<path d="M${xy(p)} L${xy(q)} L${xy(r)} Z" fill="${c}" stroke="${c}" stroke-width="0.25"/>`])}}function lines(A){for(let i=0;i<A.length;i+=12){let p=point(A,i),q=point(A,i+6);prim.push([(p[2]+q[2])/2-.004,`<path d="M${xy(p)} L${xy(q)}" fill="none" stroke="${svgRGB(A,i)}" stroke-width="0.8"/>`])}}if(wire)lines(software.L);if($('showSlice').checked&&!$('showSlice').disabled)lines(software.S);if($('double').checked){let A=software.D;for(let i=0;i<A.length;i+=6){let p=point(A,i);prim.push([p[2]-.008,`<circle cx="${p[0].toFixed(3)}" cy="${p[1].toFixed(3)}" r="1.2" fill="${svgRGB(A,i)}"/>`])}}prim.sort((a,b)=>b[0]-a[0]);if($('double').checked)for(const [a,b] of projection.lines||[]){const p=toScreen(a,W,H),q=toScreen(b,W,H);prim.push([0,`<path d="M${xy(p)} L${xy(q)}" fill="none" stroke="#b45313" stroke-width="2" stroke-linecap="round"/>`])}if($('triple').checked)for(const {point} of markerPoints()){const [x,y]=toScreen(point.p,W,H);prim.push([0,`<path d="M${x} ${y-5} L${x+5} ${y} L${x} ${y+5} L${x-5} ${y}Z" fill="#af185e" stroke="white"/>`])}download('surface-knot.svg',`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><title>Surface Knot Studio - projected mesh</title>${prim.map(p=>p[1]).join('\n')}</svg>`,'image/svg+xml')}
 function splitBezier(B,t){let a=lerp(B[0],B[1],t),b=lerp(B[1],B[2],t),c=lerp(B[2],B[3],t),d=lerp(a,b,t),e=lerp(b,c,t),f=lerp(d,e,t);return [[B[0],a,d,f],[f,e,c,B[3]]]}
 function subBezier(B,a,b){let left=splitBezier(B,b)[0];return a===0?left:splitBezier(left,a/b)[1]}
-function bezierPaths(B, hits, point) {
-    const gaps = $('style').value==='broken'
-        ? hits.map(({lo}) => [(lo-1.45)/model.N,(lo+1.45)/model.N]) : [];
-    return B.flatMap((segment, i) => {
-        let ranges = [[i/B.length,(i+1)/B.length]];
-        for (const [u,v] of gaps) {
-            ranges = ranges.flatMap(([a,b]) => v<=a || u>=b ? [[a,b]]
-                : [[a,Math.min(b,u)],[Math.max(a,v),b]].filter(([l,r])=>r-l>1e-9));
-        }
-        return ranges.map(([a,b]) => {
+function bezierPaths(B, gaps, point) {
+    return B.flatMap((segment, i) =>
+        uncutIntervals(i/B.length,(i+1)/B.length,gaps).map(([a,b]) => {
             const [start,p,q,end] = subBezier(segment,a*B.length-i,b*B.length-i).map(point);
             return `<path d="M${start} C${p} ${q} ${end}"/>`;
-        });
-    });
+        }));
 }
 
 function exportSliceSVG() {
     if (!model || model.mode==='ribbon1') return;
-    const degrees = Number($('theta').value), position = degrees/360*model.M;
-    const j = Math.floor(position), f = position-j, next = (j+1)%model.M;
-    const section = projection.P[j].map((v,i)=>lerp(v,projection.P[next][i],f));
+    const {degrees,j,f,next,points} = selectedSection();
     const B = model.beziers[j].map((seg,i)=>seg.map((v,k)=>lerp(v,model.beziers[next][i][k],f)));
     const {c,s} = projection, W=720, H=700, scale=240;
     const point = ([x,y,r]) => `${(W/2+(c*x+s*y)*scale).toFixed(4)} ${(H-40-r*scale).toFixed(4)}`;
-    const paths = bezierPaths(B, sectionHits(section), point);
+    const gaps = sectionGaps(points,sectionHits(points),scale).map(([a,b])=>[a/model.N,b/model.N]);
+    const paths = bezierPaths(B,gaps,point);
     download('bezier-section.svg', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><title>Cubic Bezier section theta ${degrees}</title><g fill="none" stroke="#183043" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">${paths.join('\n')}</g></svg>`, 'image/svg+xml');
 }
 
@@ -542,7 +645,10 @@ function exportCurvesSVG() {
     for (let j=0; j<model.M; j+=stride) {
         const th = TAU*j/model.M, cs=Math.cos(th), sn=Math.sin(th);
         const point = ([x,y,r]) => toScreen([c*x+s*y,r*cs,r*sn],W,H).map(v=>v.toFixed(4)).join(' ');
-        paths.push(...bezierPaths(model.beziers[j],projection.C[j],point));
+        const gaps = $('style').value==='broken'
+            ? projection.C[j].map(({lo})=>[(lo-1.45)/model.N,(lo+1.45)/model.N]).sort((a,b)=>a[0]-b[0])
+            : [];
+        paths.push(...bezierPaths(model.beziers[j],gaps,point));
     }
     download('bezier-surface-curves.svg', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><title>Bezier meridians, no hidden-line removal</title><g fill="none" stroke="#183043" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round">${paths.join('\n')}</g></svg>`, 'image/svg+xml');
 }
