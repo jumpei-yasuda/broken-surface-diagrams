@@ -101,7 +101,15 @@ details .row{margin-top:.5rem}
 <div id="torusBox" class="row" hidden><div><label for="p">p</label><input id="p" type="number" value="3" min="1" max="12"></div><div><label for="q">q</label><input id="q" type="number" value="4" min="-12" max="12"></div></div>
 <div id="customBox" hidden><label for="custom">3次元折れ線 [[x,y,z], …]</label><textarea id="custom">[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0]]</textarea><p class="hint">周期 Catmull–Rom 補間。自己交差・結び目型は未検証です。</p></div>
 <div class="row" id="counts"><div id="twistField"><label for="twist">ツイスト数 m</label><input id="twist" type="number" min="-12" max="12" value="2"></div><div id="rollField"><label for="roll">ロール数 n</label><input id="roll" type="number" min="-6" max="6" value="1"></div></div>
-<div id="deformBox" hidden><label for="deform">変形の種類</label><select id="deform"><option value="osc">往復回転</option><option value="shear">周期的ねじり</option><option value="mix">回転と周期的ねじり</option></select><label for="amp">変形振幅 <span id="ampV">1.0</span></label><input type="range" id="amp" min="0" max="3" step=".1" value="1"></div>
+<div id="deformBox" hidden>
+<label for="deform">変形の種類</label>
+<select id="deform" aria-describedby="deformExample">
+<optgroup label="Litherland（1979）の例"><option value="litherland-twist">Twisted · 1 回ツイスト</option><option value="litherland-roll">Untwisted · 1 回ロール</option></optgroup>
+<optgroup label="周期的な変形"><option value="osc" selected>往復回転</option><option value="shear">周期的ねじり</option><option value="mix">回転と周期的ねじり</option></optgroup>
+</select>
+<p id="deformExample" class="hint" hidden></p>
+<div id="amplitudeField"><label for="amp">変形振幅 <span id="ampV">1.0</span></label><input type="range" id="amp" min="0" max="3" step=".1" value="1"></div>
+</div>
 <label for="res">離散化精度</label><select id="res"><option value="low">低 · 96 × 96</option><option value="mid" selected>標準 · 180 × 144</option><option value="high">高 · 300 × 256</option></select>
 <button id="build" class="primary">射影を生成</button>
 <div id="msg" class="hint" role="status"></div>
@@ -169,6 +177,20 @@ function bez(B,t){let a=lerp(B[0],B[1],t),b=lerp(B[1],B[2],t),c=lerp(B[2],B[3],t
 function bezAt(B,u){let v=clamp(u,0,1)*B.length,i=Math.min(B.length-1,Math.floor(v));return bez(B[i],v-i)}
 const BASEPOINT = .137;
 const RADIUS = 1.28;
+const LITHERLAND_EXAMPLES = {
+    'litherland-twist': {
+        label:'Twisted', kind:'twist', m:1, n:0,
+        summary:'基点を固定し、メリディアン方向に 1 回転します。',
+        formula:'(λ, μ, s) ↦ (λ, μ + ρ(s), s)',
+        criterion:'カラーを横切る弧を変形すると、元の弧と合わせたループがメリディアンを 1 周します。したがって、結び目外部で p ∘ g = p となる代表はありません。'
+    },
+    'litherland-roll': {
+        label:'Untwisted', kind:'roll', m:0, n:1,
+        summary:'メリディアン角を保ち、基点を標準ロンジチュード方向に 1 周させます。',
+        formula:'(λ, μ, s) ↦ (λ + ρ(s), μ, s)',
+        criterion:'カラー上で p(λ, μ, s) = μ と取れば、変形の前後で p ∘ g = p が成り立ちます。'
+    }
+};
 
 // For the figure-eight parametrization K(t+π)=R_z(π)K(t). The tangent
 // frame is equivariant under R_z(π), so the long arc closes after half a lap.
@@ -215,13 +237,15 @@ function build() {
         if (mode === 'ribbon1') { buildRibbon(); return; }
         const key = $('knot').value, K = knotFunction();
         const def = mode === 'deform' ? $('deform').value : null;
-        const m = ['twist','roll'].includes(mode) || def === 'mix' ? integer('twist', -12, 12) : 0;
-        const n = mode === 'roll' ? integer('roll', -6, 6) : 0;
-        const amp = Number($('amp').value), res = $('res').value;
+        const example = LITHERLAND_EXAMPLES[def];
+        const hasTwist = ['twist','roll'].includes(mode) || def === 'mix';
+        const m = example?.m ?? (hasTwist ? integer('twist', -12, 12) : 0);
+        const n = example?.n ?? (mode === 'roll' ? integer('roll', -6, 6) : 0);
+        const amp = example ? 0 : Number($('amp').value), res = $('res').value;
         let [N,M] = res === 'low' ? [96,96] : res === 'high' ? [300,256] : [180,144];
         N = Math.max(N, Math.abs(n)*60);
         M = Math.max(M, Math.abs(m)*24, Math.abs(n)*36);
-        const family = arcFamily(K, mode, n, m, def, amp, Math.max(24, Math.ceil(N/3)));
+        const family = arcFamily(K, example?.kind ?? mode, n, m, def, amp, Math.max(24, Math.ceil(N/3)));
         const rings = [], beziers = [], U = N+1;
         for (let j = 0; j < M; j++) {
             const theta = TAU*j/M, {sample} = family.at(theta);
@@ -546,13 +570,19 @@ function updateInfo() {
         spin:'Artin スパン', twist:'ツイストスパン', roll:'ロールスパン（Litherland）',
         fox:'対称スパン（Fox の例）', deform:'変形スパン', ribbon:'リボン結び目（Artin スパン）'
     };
-    $('title').textContent = names[mode];
-    const turns = mode==='roll' ? ` · m = ${m} · n = ${n}` : (mode==='twist'||model.def==='mix') ? ` · m = ${m}` : '';
+    const example = LITHERLAND_EXAMPLES[model.def];
+    $('title').textContent = example ? `変形スパン · ${example.label}` : names[mode];
+    const turns = mode==='roll'||example ? ` · m = ${m} · n = ${n}` : (mode==='twist'||model.def==='mix') ? ` · m = ${m}` : '';
     $('subtitle').textContent = knotLabel+turns;
     $('overlay').textContent = `ℝ⁴ → ℝ³  ·  φ = ${$('proj').value}°`;
     $('projV').textContent = $('proj').value+'°';
     $('meshStats').textContent = `${faces.length.toLocaleString()} 三角形 · ${projection.triples.length} 三重点（数値）`;
-    const extra = mode==='roll'
+    const extra = example
+        ? `<p>結び目外部の境界近くを (λ, μ, s) で表します。λ は標準ロンジチュード角、μ はメリディアン角で、いずれも 1 周を 1 とします。s は境界からのカラー座標、ρ は 0 から 1 へ増える関数です。</p>
+           <p>変形の代表 g　<code>${example.formula}</code></p>
+           <p>${example.criterion} p は結び目外部から円周への写像で、境界ではメリディアン角を返します。</p>
+           <p><a href="https://doi.org/10.1090/S0002-9947-1979-0530058-4">Litherland (1979)</a> · <a href="https://doi.org/10.3792/pjaa.68.75">Teragaito (1992)</a></p>`
+        : mode==='roll'
         ? `<p>基点が結び目に沿って n 周します。xy 射影の writhe（${w}）でフレーミングを補正します。m の符号はアプリ内の回転規約です。</p>`
         : mode==='fox' ? '<p>八の字結び目の周期 2 の回転対称性を使います。基点が半周すると、同じ断面に戻ります。</p>'
         : mode==='deform' ? '<p>断面に加える回転を周期的に変えます。選んだ変形は、振幅を 0 にすると恒等ループまたは m 回ツイストに戻ります。</p>' : '';
@@ -573,20 +603,25 @@ function controls() {
         $('twist').value=otherTwist;
     }
     previousMode=mode;
-    if (fox && previousKnot===null) {
+    const example = mode==='deform' ? LITHERLAND_EXAMPLES[$('deform').value] : undefined;
+    const fixedKnot = fox || !!example;
+    if (fixedKnot && previousKnot===null) {
         previousKnot=$('knot').value;
         $('knot').value='figure8';
-    } else if (!fox && previousKnot!==null) {
+    } else if (!fixedKnot && previousKnot!==null) {
         $('knot').value=previousKnot;
         previousKnot=null;
     }
     const key = $('knot').value, hasTwist = ['twist','roll'].includes(mode) || mode==='deform' && $('deform').value==='mix';
-    $('knot').disabled=ribbon||fox;
+    $('knot').disabled=ribbon||fixedKnot;
     for (const id of ['proj','theta','play','showSlice','svgSlice','svgCurves','triple']) $(id).disabled=ribbon;
     $('ribbonBox').hidden=!ribbon;
     $('torusBox').hidden=key!=='torus'||ribbon;
     $('customBox').hidden=key!=='custom'||ribbon;
     $('deformBox').hidden=mode!=='deform';
+    $('amplitudeField').hidden=!!example;
+    $('deformExample').hidden=!example;
+    $('deformExample').textContent=example?.summary ?? '';
     $('twistField').hidden=!hasTwist;
     $('rollField').hidden=mode!=='roll';
     $('counts').hidden=!hasTwist;
